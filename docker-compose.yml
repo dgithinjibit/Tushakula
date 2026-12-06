@@ -1,0 +1,23 @@
+version: "3.9"
+services:
+  rust-core:
+    build: ./rust-core
+    ports:
+      - "8000:8000"
+    environment:
+      - RUST_LOG=info
+    volumes:
+      - ./rust-core:/app
+      - ./metta-knowledge:/metta:ro
+
+  python-brain:
+    build: ./python-brain
+    ports:
+      - "8080:8080"
+    environment:
+      - LOG_LEVEL=info
+    env_file:
+      - ./twilio-config/.env
+    volumes:
+      - ./python-brain:/app
+      - ./metta-knowledge:/metta:ro

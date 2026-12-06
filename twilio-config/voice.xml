@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Primary TwiML: Conversation Relay into the Rust gateway. -->
+<Response>
+  <Connect action="/handoff">
+    <ConversationRelay
+      url="wss://YOUR_HOST/ws"
+      welcomeGreeting="Hi, this is Tushakula. How can I help?"
+      transcriptionProvider="Deepgram"
+      speechModel="nova-3-general"
+      ttsProvider="ElevenLabs"
+      interruptible="speech"
+      dtmfDetection="true"
+      turnDetection="true"
+    />
+  </Connect>
+</Response>

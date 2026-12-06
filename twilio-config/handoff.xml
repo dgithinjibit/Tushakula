@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fallback TwiML: warm handoff to a human after the agent sends `end`. -->
+<Response>
+  <Say>Connecting you to a teammate now.</Say>
+  <Dial>{{HANDOFF_PHONE_NUMBER}}</Dial>
+</Response>
