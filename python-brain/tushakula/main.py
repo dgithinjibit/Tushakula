@@ -1,7 +1,10 @@
 """Main FastAPI application for the Python brain."""
 from contextlib import asynccontextmanager
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from tushakula.api.routes import router as api_router
 from tushakula.policy.metta_engine import MeTTaPolicyEngine
@@ -10,15 +13,14 @@ from tushakula.policy.metta_engine import MeTTaPolicyEngine
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize resources on startup and cleanup on shutdown."""
-    # Initialize the policy engine
     app.state.policy_engine = MeTTaPolicyEngine()
     app.state.policy_engine.load_default_policies()
-    
+
     print("✓ Policy engine initialized")
     print(f"✓ Loaded {len(app.state.policy_engine.get_loaded_policies())} policies")
-    
+
     yield
-    
+
     print("✓ Shutting down Python brain")
 
 
@@ -26,10 +28,9 @@ app = FastAPI(
     title="Tushakula Python Brain",
     description="Policy engine for voice agent",
     version="0.1.0",
-    lifespan=lifespan
+    lifespan=lifespan,
 )
 
-# Add CORS middleware
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -38,14 +39,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Include API routes
 app.include_router(api_router, prefix="/api")
+
+# Test/demo UI — served from the same origin, no CORS needed.
+app.mount("/ui", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="ui")
 
 
 @app.get("/")
 async def root():
     """Health check endpoint."""
-    return {"status": "ok", "service": "tushakula-brain"}
+    return {"status": "ok", "service": "tushakula-brain", "ui": "/ui"}
 
 
 if __name__ == "__main__":

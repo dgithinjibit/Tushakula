@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tushakula — Neuro-Symbolic Support Agent</title>
+<style>
+  :root {
+    --bg: #0b1020; --panel: #131a2e; --border: #232c47;
+    --text: #e6eaf5; --muted: #8b94ad; --accent: #2dd4bf;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text);
+    height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    padding: 14px 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 12px;
+  }
+  header h1 { font-size: 17px; font-weight: 600; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  #status { margin-left: auto; font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  #status .dot { width: 8px; height: 8px; border-radius: 50%; background: #ef4444; }
+  #status.online .dot { background: #22c55e; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #chatcol { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #chat { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .msg { max-width: 78%; }
+  .msg.user { align-self: flex-end; }
+  .msg.agent { align-self: flex-start; }
+  .bubble { padding: 10px 14px; border-radius: 12px; font-size: 14px; line-height: 1.45; }
+  .user .bubble { background: #1d4ed8; color: #fff; border-bottom-right-radius: 4px; }
+  .agent .bubble { background: var(--panel); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+  .meta { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .badge {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    padding: 2px 8px; border-radius: 999px; letter-spacing: .4px;
+  }
+  .badge.continue { background: #1e3a8a; color: #93c5fd; }
+  .badge.escalate { background: #78350f; color: #fcd34d; }
+  .badge.resolve  { background: #14532d; color: #86efac; }
+  .badge.block    { background: #7f1d1d; color: #fca5a5; }
+  details { margin-top: 6px; font-size: 12px; }
+  summary { cursor: pointer; color: var(--accent); user-select: none; }
+  details ol {
+    margin: 8px 0 0 18px; color: var(--muted);
+    font-family: ui-monospace, monospace; font-size: 11.5px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  details li.hop { color: var(--accent); }
+  #inputrow { display: flex; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border); }
+  #input {
+    flex: 1; background: var(--panel); border: 1px solid var(--border);
+    color: var(--text); border-radius: 10px; padding: 11px 14px; font-size: 14px; outline: none;
+  }
+  #input:focus { border-color: var(--accent); }
+  button.send {
+    background: var(--accent); color: #06281f; border: none; border-radius: 10px;
+    padding: 0 22px; font-weight: 700; font-size: 14px; cursor: pointer;
+  }
+  aside {
+    width: 280px; border-left: 1px solid var(--border); padding: 18px;
+    overflow-y: auto; display: flex; flex-direction: column; gap: 18px;
+  }
+  aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); margin-bottom: 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 999px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  .field input {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 8px 10px; font-size: 13px; outline: none;
+  }
+  .hint { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tushakula</h1>
+  <span class="sub">neuro-symbolic support · OpenCog Hyperon</span>
+  <span id="status"><span class="dot"></span><span id="statustext">checking…</span></span>
+</header>
+<main>
+  <div id="chatcol">
+    <div id="chat"></div>
+    <div id="inputrow">
+      <input id="input" placeholder="Type a customer message…" autocomplete="off">
+      <button class="send" onclick="sendCurrent()">Send</button>
+    </div>
+  </div>
+  <aside>
+    <section>
+      <h2>Scenarios</h2>
+      <div class="chips">
+        <button class="chip" onclick="quick('Hello there')">Greeting</button>
+        <button class="chip" onclick="quick('I want a refund')">Refund</button>
+        <button class="chip" onclick="quick('Let me speak to a human')">Human</button>
+        <button class="chip" onclick="quick('I use a screen reader and need help')">Accessibility</button>
+        <button class="chip" onclick="quick('I will sue you')">Legal</button>
+        <button class="chip" onclick="quick('Delete my account')">Deletion</button>
+        <button class="chip" onclick="quick('Thank you so much!')">Thanks</button>
+      </div>
+    </section>
+    <section>
+      <h2>Ticket context</h2>
+      <div class="field">
+        <label>Days since purchase</label>
+        <input id="days" type="number" min="0" placeholder="leave empty = unknown">
+      </div>
+      <div class="field">
+        <label>Order ID</label>
+        <input id="order" type="text" placeholder="ORD-123">
+      </div>
+      <div class="field">
+        <label>Refund window (days)</label>
+        <input id="window" type="number" value="30">
+      </div>
+      <p class="hint">
+        Refund demo: empty days → agent asks for info (continue).<br>
+        days ≤ window → <b>resolve</b>. days &gt; window → <b>escalate</b>.<br>
+        Every decision shows its Hyperon reasoning trace.
+      </p>
+    </section>
+  </aside>
+</main>
+<script>
+  const chat = document.getElementById('chat');
+  const input = document.getElementById('input');
+  const ticketId = 'WEB-' + Math.random().toString(36).slice(2, 8).toUpperCase();
+  let turnIndex = 0;
+
+  async function checkHealth() {
+    const el = document.getElementById('status');
+    try {
+      const r = await fetch('/api/health');
+      if (r.ok) { el.classList.add('online'); document.getElementById('statustext').textContent = 'brain online'; return; }
+    } catch (e) {}
+    document.getElementById('statustext').textContent = 'brain offline';
+  }
+
+  function addUser(text) {
+    const d = document.createElement('div');
+    d.className = 'msg user';
+    d.innerHTML = '<div class="bubble"></div>';
+    d.querySelector('.bubble').textContent = text;
+    chat.appendChild(d); chat.scrollTop = chat.scrollHeight;
+  }
+
+  function addAgent(data) {
+    const d = document.createElement('div');
+    d.className = 'msg agent';
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = data.reply;
+    d.appendChild(bubble);
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + data.action;
+    badge.textContent = data.action;
+    meta.appendChild(badge);
+    d.appendChild(meta);
+
+    if (data.trace && data.trace.length) {
+      const det = document.createElement('details');
+      const sum = document.createElement('summary');
+      sum.textContent = 'Reasoning trace (' + data.trace.length + ' steps)';
+      det.appendChild(sum);
+      const ol = document.createElement('ol');
+      data.trace.forEach(t => {
+        const li = document.createElement('li');
+        li.textContent = t;
+        if (t.includes('Hyperon match') || t.includes('Rule fired')) li.className = 'hop';
+        ol.appendChild(li);
+      });
+      det.appendChild(ol);
+      d.appendChild(det);
+    }
+    chat.appendChild(d); chat.scrollTop = chat.scrollHeight;
+  }
+
+  async function send(text) {
+    if (!text.trim()) return;
+    addUser(text);
+    const context = { refund_window_days: Number(document.getElementById('window').value || 30) };
+    const days = document.getElementById('days').value;
+    const order = document.getElementById('order').value.trim();
+    if (days !== '') context.days_since_purchase = Number(days);
+    if (order) context.order_id = order;
+    try {
+      const r = await fetch('/api/turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticket_id: ticketId, user_id: 'web-user', transcript: text, turn_index: turnIndex++, context })
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      addAgent(await r.json());
+    } catch (e) {
+      addAgent({ reply: 'Error contacting brain: ' + e.message, action: 'block', trace: [] });
+    }
+  }
+
+  function sendCurrent() { const t = input.value; input.value = ''; send(t); }
+  function quick(t) { send(t); }
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') sendCurrent(); });
+  checkHealth();
+</script>
+</body>
+</html>
