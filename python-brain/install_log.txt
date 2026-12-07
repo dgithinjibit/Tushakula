@@ -1,0 +1,6 @@
+Using pip 26.2.2 from /usr/local/python/3.14.2/lib/python3.14/site-packages/pip (python 3.14)
+ERROR: Could not find a version that satisfies the requirement hyperon (from versions: none)
+
+[notice] A new release of pip is available: 26.2.2 -> 26.3
+[notice] To update, run: /usr/local/python/3.14.2/bin/python3 -m pip install --upgrade pip
+ERROR: No matching distribution found for hyperon

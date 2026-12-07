@@ -1,22 +1,53 @@
-"""Tushakula brain entry point."""
-
+"""Main FastAPI application for the Python brain."""
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-from tushakula.api.routes import create_router
-from tushakula.config import get_settings
-from tushakula.triage.intent import BrainBackend, build_backend
-
-
-def create_app(backend: BrainBackend | None = None) -> FastAPI:
-    settings = get_settings()
-    app = FastAPI(title="Tushakula Brain", version="0.1.0")
-    app.include_router(create_router(backend or build_backend(settings)))
-    return app
+from tushakula.api.routes import router as api_router
+from tushakula.policy.metta_engine import MeTTaPolicyEngine
 
 
-app = create_app()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize resources on startup and cleanup on shutdown."""
+    # Initialize the policy engine
+    app.state.policy_engine = MeTTaPolicyEngine()
+    app.state.policy_engine.load_default_policies()
+    
+    print("✓ Policy engine initialized")
+    print(f"✓ Loaded {len(app.state.policy_engine.get_loaded_policies())} policies")
+    
+    yield
+    
+    print("✓ Shutting down Python brain")
+
+
+app = FastAPI(
+    title="Tushakula Python Brain",
+    description="Policy engine for voice agent",
+    version="0.1.0",
+    lifespan=lifespan
+)
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Include API routes
+app.include_router(api_router, prefix="/api")
+
+
+@app.get("/")
+async def root():
+    """Health check endpoint."""
+    return {"status": "ok", "service": "tushakula-brain"}
+
 
 if __name__ == "__main__":
     import uvicorn
-
-    uvicorn.run("tushakula.main:app", host="0.0.0.0", port=8080, reload=True)
+    uvicorn.run(app, host="0.0.0.0", port=8000)

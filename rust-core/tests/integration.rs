@@ -17,7 +17,7 @@ async fn start_mock_brain(reply: &'static str, delay_ms: u64) -> String {
 
     let app = Router::new()
         .route(
-            "/turn",
+            "/api/turn",
             post(move |Query(q): Query<Q>, Json(body): Json<Value>| {
                 let reply = reply.to_string();
                 async move {
@@ -29,12 +29,13 @@ async fn start_mock_brain(reply: &'static str, delay_ms: u64) -> String {
                     Json(json!({
                         "reply": format!("{reply} | heard: {transcript}"),
                         "action": "reply",
+                        "confidence": 0.9,
                         "trace": ["mock-trace-entry"]
                     }))
                 }
             }),
         )
-        .route("/health", axum::routing::get(|| async { "ok" }));
+        .route("/api/health", axum::routing::get(|| async { "ok" }));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -135,8 +136,8 @@ async fn full_happy_path_call() {
         .map(|f| f["token"].as_str().unwrap_or("").to_string())
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(spoken.contains("Refund approved"));
-    assert!(spoken.contains("heard: I want a refund"), "contract echo");
+    assert!(spoken.contains("Refund approved"), "spoken was: {spoken}");
+    assert!(spoken.contains("heard: I want a refund"), "contract echo; spoken was: {spoken}");
 }
 
 #[tokio::test]

@@ -1,0 +1,5 @@
+# ASI:One (Fetch.ai) — OpenAI-compatible API
+# Get your key at https://asi1.ai/platform/developer
+ASI_ONE_API_KEY=sk-your-asi-one-key-here
+OPENAI_BASE_URL=https://api.asi1.ai/v1
+OPENAI_MODEL=asi1-mini

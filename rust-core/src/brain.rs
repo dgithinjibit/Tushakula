@@ -1,199 +1,183 @@
-//! HTTP client for the Python brain.
-//!
-//! Contract (must match python-brain/tushakula/api/schemas.py):
-//!   POST {base_url}/turn
-//!   Request:  SessionSnapshot (call_sid, from_number, transcript, lang, turn_index)
-//!   Response: BrainReply     (reply, action, trace)
+//! HTTP client for communicating with the Python brain service.
 
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use thiserror::Error;
-use tracing::{debug, error};
+use tracing::{debug, error, info};
 
 use crate::turn::session::SessionSnapshot;
 
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Error)]
 pub enum BrainError {
-    #[error("http request failed: {0}")]
+    #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
 
-    #[error("brain returned status {0}")]
-    Status(u16),
+    #[error("Brain service returned status {0}: {1}")]
+    BadStatus(u16, String),
 
-    #[error("brain returned invalid json: {0}")]
+    #[error("Failed to parse brain response: {0}")]
     Parse(String),
 }
 
-// ---------------------------------------------------------------------------
-// Wire types (must mirror Python schemas exactly)
-// ---------------------------------------------------------------------------
-
-/// Request body sent to the brain. Matches `TurnRequest` in Python.
 #[derive(Debug, Clone, Serialize)]
 pub struct TurnRequest {
-    pub call_sid: String,
-    pub from_number: String,
+    pub ticket_id: String,
+    pub user_id: String,
     pub transcript: String,
-    pub lang: Option<String>,
     pub turn_index: usize,
 }
 
-impl From<SessionSnapshot> for TurnRequest {
-    fn from(s: SessionSnapshot) -> Self {
-        Self {
-            call_sid: s.call_sid,
-            from_number: s.from_number,
-            transcript: s.transcript,
-            lang: s.lang,
-            turn_index: s.turn_index,
-        }
-    }
-}
-
-/// Response body from the brain. Matches `TurnResponse` in Python.
 #[derive(Debug, Clone, Deserialize)]
-pub struct BrainReply {
+pub struct TurnResponse {
     pub reply: String,
-
-    /// `"reply"` | `"escalate"` | `"end"`
-    #[serde(default = "default_action")]
-    pub action: String,
-
-    /// MeTTa reasoning trace (Phase 2+). Empty in Phase 1.
+    pub action: String, // "continue", "escalate", "resolve", "block"
+    pub confidence: f64,
     #[serde(default)]
     pub trace: Vec<String>,
 }
 
-fn default_action() -> String {
-    "reply".to_string()
-}
-
-// ---------------------------------------------------------------------------
-// Client
-// ---------------------------------------------------------------------------
-
 #[derive(Clone)]
 pub struct BrainClient {
-    http: reqwest::Client,
+    client: Client,
     base_url: String,
 }
 
 impl BrainClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
         Self {
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
+            client: Client::builder()
+                .timeout(Duration::from_secs(15))
                 .build()
-                .expect("valid http client"),
-            base_url: base_url.into(),
+                .expect("Failed to create HTTP client"),
+            base_url,
         }
     }
 
-    /// Send one completed turn to the brain and get a reply.
-    pub async fn turn(&self, snapshot: &SessionSnapshot) -> Result<BrainReply, BrainError> {
-        let url = format!("{}/turn", self.base_url.trim_end_matches('/'));
-        let req: TurnRequest = snapshot.clone().into();
+    /// Called by the WebSocket handler with a session snapshot.
+    pub async fn turn(&self, snapshot: &SessionSnapshot) -> Result<TurnResponse, BrainError> {
+        let req = TurnRequest {
+            ticket_id: snapshot.call_sid.clone(),
+            user_id: snapshot.from_number.clone(),
+            transcript: snapshot.transcript.clone(),
+            turn_index: snapshot.turn_index,
+        };
+        self.process_turn(req).await
+    }
 
-        debug!(call = %req.call_sid, turn = req.turn_index, "calling brain");
+    /// Core HTTP request logic.
+    pub async fn process_turn(&self, req: TurnRequest) -> Result<TurnResponse, BrainError> {
+        let url = format!("{}/api/turn", self.base_url);
+        info!("Calling brain with transcript: {}", req.transcript);
 
-        let res = self.http.post(&url).json(&req).send().await?;
-        let status = res.status();
+        let response = self.client.post(&url).json(&req).send().await?;
+        let status = response.status();
 
         if !status.is_success() {
-            let body = res.text().await.unwrap_or_default();
-            error!(status = %status, body, "brain error response");
-            return Err(BrainError::Status(status.as_u16()));
+            let body = response.text().await.unwrap_or_default();
+            error!(status = %status, body = %body, "Brain service error");
+            return Err(BrainError::BadStatus(status.as_u16(), body));
         }
 
-        let reply: BrainReply = res
+        let turn_response: TurnResponse = response
             .json()
             .await
             .map_err(|e| BrainError::Parse(e.to_string()))?;
 
-        debug!(action = %reply.action, "brain replied");
-        Ok(reply)
+        debug!(action = %turn_response.action, "Brain responded");
+        Ok(turn_response)
     }
 
-    /// Quick health check against the brain's /health endpoint.
-    pub async fn health(&self) -> Result<bool, BrainError> {
-        let url = format!("{}/health", self.base_url.trim_end_matches('/'));
-        let res = self.http.get(&url).send().await?;
-        Ok(res.status().is_success())
+    pub async fn health_check(&self) -> Result<bool, BrainError> {
+        let url = format!("{}/api/health", self.base_url);
+        let response = self.client.get(&url).send().await?;
+        Ok(response.status().is_success())
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_brain_reply_deserialize_minimal() {
-        let raw = r#"{"reply":"hello"}"#;
-        let r: BrainReply = serde_json::from_str(raw).unwrap();
-        assert_eq!(r.reply, "hello");
-        assert_eq!(r.action, "reply", "action defaults to reply");
-        assert!(r.trace.is_empty());
+    fn test_client_creation() {
+        let client = BrainClient::new("http://localhost:8000");
+        assert_eq!(client.base_url, "http://localhost:8000");
     }
 
     #[test]
-    fn test_brain_reply_deserialize_full() {
-        let raw = r#"{
-            "reply": "Denied: window is 14 days.",
-            "action": "reply",
-            "trace": ["within-window(o123,false)", "rule:refund-window failed"]
-        }"#;
-        let r: BrainReply = serde_json::from_str(raw).unwrap();
-        assert_eq!(r.trace.len(), 2);
-        assert!(r.reply.contains("14 days"));
-    }
-
-    #[test]
-    fn test_brain_reply_deserialize_escalate() {
-        let raw = r#"{
-            "reply": "Connecting you to a teammate now.",
-            "action": "escalate",
-            "trace": ["rule:explicit-human-request matched"]
-        }"#;
-        let r: BrainReply = serde_json::from_str(raw).unwrap();
-        assert_eq!(r.action, "escalate");
-        assert_eq!(r.trace.len(), 1);
-    }
-
-    #[test]
-    fn test_turn_request_from_snapshot() {
-        let snap = SessionSnapshot {
-            call_sid: "CA123".to_string(),
-            from_number: "+254700111222".to_string(),
+    fn test_turn_request_serialization() {
+        let req = TurnRequest {
+            ticket_id: "T1".to_string(),
+            user_id: "U1".to_string(),
             transcript: "I want a refund".to_string(),
-            lang: Some("en-US".to_string()),
-            turn_index: 2,
+            turn_index: 0,
         };
-        let req: TurnRequest = snap.into();
-        assert_eq!(req.call_sid, "CA123");
-        assert_eq!(req.transcript, "I want a refund");
-        assert_eq!(req.turn_index, 2);
-        assert_eq!(req.lang.as_deref(), Some("en-US"));
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("T1"));
+        assert!(json.contains("refund"));
     }
 
     #[test]
-    fn test_base_url_trailing_slash_normalized() {
-        let c = BrainClient::new("http://localhost:8080/");
-        assert_eq!(c.base_url, "http://localhost:8080/");
-        // The URL is built with trim_end_matches, so it works either way.
-        let url = format!("{}/turn", c.base_url.trim_end_matches('/'));
-        assert_eq!(url, "http://localhost:8080/turn");
+    fn test_turn_response_deserialization() {
+        let json = r#"{
+            "reply": "I'll connect you with a human agent.",
+            "action": "escalate",
+            "confidence": 0.9,
+            "trace": ["Rule 'human_request' matched"]
+        }"#;
+        let resp: TurnResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.action, "escalate");
+        assert_eq!(resp.trace.len(), 1);
     }
 
-    #[test]
-    fn test_error_display() {
-        let e = BrainError::Status(500);
-        assert_eq!(e.to_string(), "brain returned status 500");
+    #[tokio::test]
+    async fn test_health_check_unavailable() {
+        let client = BrainClient::new("http://localhost:9999");
+        let result = client.health_check().await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Python brain running on port 8000"]
+    async fn test_live_brain_connection() {
+        // This test requires the Python brain to be running on port 8000
+        let client = BrainClient::new("http://localhost:8000");
+        
+        // 1. Verify the Python brain is healthy
+        let is_healthy = client.health_check().await.unwrap();
+        assert!(is_healthy, "Python brain should be healthy at localhost:8000");
+
+        // 2. Test a turn that should trigger the "human_request" policy
+        let req = TurnRequest {
+            ticket_id: "T-LIVE-001".to_string(),
+            user_id: "U-LIVE-001".to_string(),
+            transcript: "I need to speak to a human agent immediately".to_string(),
+            turn_index: 0,
+        };
+
+        let resp = client.process_turn(req).await.unwrap();
+        
+        // Verify the response matches what we expect from the Python brain
+        assert_eq!(resp.action, "escalate", "Expected escalation for human request");
+        assert!(
+            resp.reply.to_lowercase().contains("human"),
+            "Reply should mention human agent, got: {}",
+            resp.reply
+        );
+        
+        // Verify the trace shows the policy rule fired
+        let trace_str = resp.trace.join(" ").to_lowercase();
+        assert!(
+            trace_str.contains("human_request") || trace_str.contains("escalate"),
+            "Trace should show policy rule matching, got: {:?}",
+            resp.trace
+        );
+        
+        println!("Live integration test passed!");
+        println!("   Action: {}", resp.action);
+        println!("   Reply: {}", resp.reply);
+        println!("   Trace: {:?}", resp.trace);
     }
 }

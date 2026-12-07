@@ -1,0 +1,14 @@
+services:
+  brain:
+    build: .
+    container_name: tushakula-brain
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./tushakula:/app/tushakula
+      - ./tests:/app/tests
+    environment:
+      - PYTHONUNBUFFERED=1
+    command: uvicorn tushakula.main:app --host 0.0.0.0 --port 8000 --reload
