@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from tushakula.api.routes import router as api_router
 from tushakula.policy.metta_engine import MeTTaPolicyEngine
+from tushakula.api.analytics import router as analytics_router
 
 
 @asynccontextmanager
@@ -40,6 +41,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix="/api")
+app.include_router(analytics_router, prefix="/api")
 
 # Test/demo UI — served from the same origin, no CORS needed.
 app.mount("/ui", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="ui")

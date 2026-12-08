@@ -140,3 +140,10 @@ Twilio Voice AI Hackathon — Track 1: The Voice AI Agent
 License
 
 MIT — see LICENSE.
+
+After each codespace reload,
+"""
+cd /workspaces/Tushakula/python-brain && docker compose up -d
+ngrok http --domain=microcosmical-nonlugubriously-xiomara.ngrok-free.dev 8000cd /workspaces/Tushakula/python-brain && docker compose up -d
+ngrok http --domain=microcosmical-nonlugubriously-xiomara.ngrok-free.dev 8000
+"""

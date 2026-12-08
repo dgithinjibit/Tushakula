@@ -13,3 +13,20 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
     command: uvicorn tushakula.main:app --host 0.0.0.0 --port 8000 --reload
+
+  agent:
+    build: .
+    container_name: tushakula-agent
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    env_file:
+      - .env
+    volumes:
+      - ./tushakula:/app/tushakula
+    environment:
+      - PYTHONUNBUFFERED=1
+      - BRAIN_URL=http://brain:8000
+    depends_on:
+      - brain
+    command: python -m tushakula.agentverse.agent

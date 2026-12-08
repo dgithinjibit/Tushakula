@@ -3,3 +3,6 @@
 ASI_ONE_API_KEY=sk-your-asi-one-key-here
 OPENAI_BASE_URL=https://api.asi1.ai/v1
 OPENAI_MODEL=asi1-mini
+
+#Then run cd /workspaces/Tushakula/python-brain
+#echo "AGENT_SEED=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" >> .env
