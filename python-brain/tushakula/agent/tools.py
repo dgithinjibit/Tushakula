@@ -1,6 +1,7 @@
-"""Scoped tools + mock business backend.
+"""Tool execution layer (mock commerce backend).
 
-Swap ORDERS/KB for real DB/API calls later — the agent loop won't change.
+Contract: execute_tool(tool, args, session) ->
+  {"ok": bool, "result": Any, "facts_added": [str]}
 """
 from __future__ import annotations
 
@@ -11,88 +12,137 @@ REFUND_WINDOW_DAYS = 30
 REFUND_CAP_USD = 500.0
 
 ORDERS: Dict[str, Dict[str, Any]] = {
-    "ORD-123": {"product": "Pro plan (monthly)", "amount_usd": 49.99, "days_ago": 5, "status": "paid"},
-    "ORD-999": {"product": "Team plan (annual)", "amount_usd": 120.00, "days_ago": 45, "status": "paid"},
-    "ORD-777": {"product": "Enterprise add-on", "amount_usd": 899.00, "days_ago": 10, "status": "paid"},
+    "ORD-123": {"product": "Pro Plan (Monthly)", "amount": 49.99, "days_ago": 12,
+                "status": "delivered", "customer_email": "skwar3@example.com",
+                "phone_last4": "5792"},
+    "ORD-456": {"product": "Annual Enterprise", "amount": 899.00, "days_ago": 5,
+                "status": "delivered", "customer_email": "bigcorp@example.com",
+                "phone_last4": "0000"},
+    "ORD-777": {"product": "Starter Plan", "amount": 19.99, "days_ago": 45,
+                "status": "delivered", "customer_email": "late@example.com",
+                "phone_last4": "1111"},
+}
+
+SUBSCRIPTIONS: Dict[str, Dict[str, Any]] = {
+    "SUB-001": {"plan": "Pro Monthly", "price": 49.99, "status": "active", "phone_last4": "5792"},
+    "SUB-002": {"plan": "Starter", "price": 19.99, "status": "cancelled", "phone_last4": "2222"},
 }
 
 KB = [
-    {"title": "Refund policy",
-     "text": f"Refunds are allowed within {REFUND_WINDOW_DAYS} days of purchase. "
-             f"Refunds above ${REFUND_CAP_USD:.0f} require human approval."},
-    {"title": "Password reset",
-     "text": "Go to Settings > Security > Reset password. A reset link is emailed "
-             "within 2 minutes and expires after 30 minutes."},
-    {"title": "Support hours",
-     "text": "Human support is available 24/7 for urgent issues. "
-             "Billing specialists are available 8am-8pm EAT."},
+    {"title": "Refund policy", "body": "Refunds are available within 30 days of purchase, up to $500. "
+     "Refunds return to the original payment method in 5-7 business days."},
+    {"title": "Cancel a subscription", "body": "Subscriptions can be cancelled anytime; access continues "
+     "until the end of the current billing cycle. No partial-cycle refunds."},
+    {"title": "Invoices", "body": "Invoices are emailed after each payment and can be re-sent on request "
+     "to the email on the order."},
+    {"title": "Delivery & tracking", "body": "Digital plans activate instantly. Order status can be "
+     "checked with the order ID."},
 ]
 
 
-def execute_tool(name: str, args: Dict[str, Any], session) -> Dict[str, Any]:
-    """Execute an approved tool. Returns {ok, result, facts_added}."""
-    facts_added: list[str] = []
+def _ok(result: Any, facts: list[str] | None = None) -> Dict[str, Any]:
+    return {"ok": True, "result": result, "facts_added": facts or []}
 
-    if name == "lookup_order":
-        oid = str(args.get("order_id", "")).upper().strip()
-        order = ORDERS.get(oid)
-        if not order:
-            return {"ok": False, "result": f"Order '{oid}' not found. Ask the customer to confirm the order ID.", "facts_added": []}
-        session.order = {"order_id": oid, **order}
-        facts_added.append("order_verified")
-        facts_added.append("under_cap" if order["amount_usd"] <= REFUND_CAP_USD else "over_cap")
-        session.facts.update(facts_added)
-        return {"ok": True, "result": {"order_id": oid, **order}, "facts_added": facts_added}
 
-    if name == "check_refund_eligibility":
-        oid = str(args.get("order_id", "")).upper().strip()
-        order = ORDERS.get(oid)
-        if not order:
-            return {"ok": False, "result": f"Order '{oid}' not found.", "facts_added": []}
-        session.order = {"order_id": oid, **order}
-        within = order["days_ago"] <= REFUND_WINDOW_DAYS
-        facts_added = ["order_verified", "within_window" if within else "outside_window",
-                       "under_cap" if order["amount_usd"] <= REFUND_CAP_USD else "over_cap"]
-        session.facts.update(facts_added)
-        return {"ok": True, "result": {
-            "order_id": oid, "days_since_purchase": order["days_ago"],
-            "window_days": REFUND_WINDOW_DAYS, "amount_usd": order["amount_usd"],
-            "cap_usd": REFUND_CAP_USD,
-            "eligible": within and order["amount_usd"] <= REFUND_CAP_USD,
-        }, "facts_added": facts_added}
+def _fail(result: Any) -> Dict[str, Any]:
+    return {"ok": False, "result": result, "facts_added": []}
 
-    if name == "search_kb":
-        q = str(args.get("query", "")).lower()
-        scored = sorted(KB, key=lambda a: sum(w in a["text"].lower() + a["title"].lower() for w in q.split()), reverse=True)
-        return {"ok": True, "result": scored[:2], "facts_added": []}
 
-    if name == "issue_refund":
-        # Defense in depth: executor re-checks even though the manager already gated.
-        required = {"order_verified", "within_window", "under_cap"}
-        if not required.issubset(session.facts):
-            return {"ok": False, "result": f"Refund blocked: missing {sorted(required - session.facts)}", "facts_added": []}
+def execute_tool(tool: str, args: Dict[str, Any], session) -> Dict[str, Any]:
+    if tool == "lookup_order":
+        oid = str(args.get("order_id", "")).strip().upper()
+        rec = ORDERS.get(oid)
+        if not rec:
+            return _fail({"error": f"order {oid} not found"})
+        session.order = {"order_id": oid, **rec}
+        return _ok(session.order, ["order_verified"])
+
+    if tool == "verify_identity":
+        last4 = str(args.get("phone_last4", "")).strip()[-4:]
+        oid = str(args.get("order_id", "")).strip().upper()
+        sid = str(args.get("sub_id", "")).strip().upper()
+        rec = ORDERS.get(oid) or SUBSCRIPTIONS.get(sid)
+        if not rec:
+            return _fail({"error": "no such order/subscription to verify against"})
+        if last4 and last4 == rec["phone_last4"]:
+            return _ok({"verified": True}, ["identity_verified"])
+        return _fail({"verified": False,
+                      "hint": "digits do not match our records; ask the customer to re-check"})
+
+    if tool == "check_refund_eligibility":
+        oid = str(args.get("order_id", "")).strip().upper()
+        rec = session.order if (session.order and session.order.get("order_id") == oid) else None
+        rec = rec or ({"order_id": oid, **ORDERS[oid]} if oid in ORDERS else None)
+        if not rec:
+            return _fail({"error": f"order {oid} not found"})
+        facts = []
+        within = rec["days_ago"] <= REFUND_WINDOW_DAYS
+        under = rec["amount"] <= REFUND_CAP_USD
+        facts.append("within_window" if within else "outside_window")
+        facts.append("under_cap" if under else "over_cap")
+        return _ok({"order_id": oid, "days_ago": rec["days_ago"], "amount": rec["amount"],
+                    "within_window": within, "under_cap": under,
+                    "eligible": within and under}, facts)
+
+    if tool == "issue_refund":
         if not session.order:
-            return {"ok": False, "result": "No order in session.", "facts_added": []}
-        if session.order.get("status") == "refunded":
-            return {"ok": False, "result": "Order already refunded.", "facts_added": []}
-        refund_id = "RF-" + uuid.uuid4().hex[:8].upper()
-        ORDERS[session.order["order_id"]]["status"] = "refunded"
-        session.order["status"] = "refunded"
+            return _fail({"error": "no verified order in session"})
+        oid = session.order["order_id"]
+        refund_id = f"RF-{uuid.uuid4().hex[:8].upper()}"
+        ORDERS[oid]["status"] = "refund_processing"
+        ORDERS[oid]["refund_id"] = refund_id
+        session.order["status"] = "refund_processing"
         session.completed_action = True
-        return {"ok": True, "result": {
-            "refund_id": refund_id, "order_id": session.order["order_id"],
-            "amount_usd": session.order["amount_usd"], "eta": "5-7 business days",
-        }, "facts_added": ["refund_issued"]}
+        return _ok({"refund_id": refund_id, "order_id": oid,
+                    "amount": session.order["amount"], "eta": "5-7 business days"})
 
-    if name == "create_ticket":
-        summary = str(args.get("summary", "")).strip()
-        if not summary:
-            return {"ok": False, "result": "summary is required", "facts_added": []}
-        tid = "TCK-" + uuid.uuid4().hex[:6].upper()
+    if tool == "lookup_subscription":
+        sid = str(args.get("sub_id", "")).strip().upper()
+        rec = SUBSCRIPTIONS.get(sid)
+        if not rec:
+            return _fail({"error": f"subscription {sid} not found"})
+        facts = ["sub_verified"] + (["sub_active"] if rec["status"] == "active" else [])
+        return _ok({"sub_id": sid, **rec}, facts)
+
+    if tool == "cancel_subscription":
+        sid = str(args.get("sub_id", "")).strip().upper()
+        rec = SUBSCRIPTIONS.get(sid)
+        if not rec:
+            return _fail({"error": f"subscription {sid} not found"})
+        if rec["status"] != "active":
+            return _fail({"error": "subscription is not active"})
+        rec["status"] = "cancelled"
         session.completed_action = True
-        return {"ok": True, "result": {"ticket_id": tid, "summary": summary}, "facts_added": ["ticket_created"]}
+        return _ok({"sub_id": sid, "status": "cancelled",
+                    "access_until": "end of current billing cycle"})
 
-    if name in ("reply", "escalate_to_human"):
-        return {"ok": True, "result": "terminal", "facts_added": []}
+    if tool == "track_order":
+        oid = str(args.get("order_id", "")).strip().upper()
+        rec = ORDERS.get(oid)
+        if not rec:
+            return _fail({"error": f"order {oid} not found"})
+        out = {"order_id": oid, "status": rec["status"], "product": rec["product"]}
+        if rec.get("refund_id"):
+            out["refund_id"] = rec["refund_id"]
+        return _ok(out)
 
-    return {"ok": False, "result": f"Unknown tool '{name}'", "facts_added": []}
+    if tool == "resend_invoice":
+        oid = str(args.get("order_id", "")).strip().upper()
+        rec = ORDERS.get(oid)
+        if not rec:
+            return _fail({"error": f"order {oid} not found"})
+        email = rec["customer_email"]
+        masked = email[:2] + "***@" + email.split("@")[-1]
+        session.completed_action = True
+        return _ok({"order_id": oid, "invoice_sent_to": masked})
+
+    if tool == "search_kb":
+        q = str(args.get("query", "")).lower()
+        hits = [a for a in KB if any(w in (a["title"] + a["body"]).lower()
+                                     for w in q.split() if len(w) > 3)]
+        return _ok(hits[:2] or KB[:1])
+
+    if tool == "create_ticket":
+        return _ok({"logged": True, "summary": str(args.get("summary", ""))[:200]})
+
+    return _fail({"error": f"tool {tool} is not executable (terminal or unknown)"})

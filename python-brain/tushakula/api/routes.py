@@ -1,31 +1,36 @@
-"""API routes: agent loop first, symbolic router as fallback.
+"""API routes v0.5.1: TwiML delivery (trial-safe) + CSAT + rate limiting.
 
-WhatsApp path is production-shaped:
-- stable per-customer sessions (memory across messages)
-- instant webhook ack + background processing (no Twilio 15s timeout)
-- MessageSid dedup (webhook retries can't double-process)
-- replies + human-handoff alerts sent via Twilio REST API
+Keeps: stable per-customer sessions, MessageSid dedup, outbox for slow replies,
+escalation tickets, post-resolution CSAT capture, per-number rate limit.
+NEW: ticket IDs are TU-<phone> — shared with the voice channel, so a customer
+can text on WhatsApp and call by phone with one continuous memory.
 """
+import asyncio
 import os
-from collections import OrderedDict
-from typing import Any, Dict, Optional
+import time
+from collections import OrderedDict, deque
+from typing import Any, Dict, List, Optional
 from xml.sax.saxutils import escape
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Form, HTTPException, Request, Response
+from fastapi import APIRouter, Form, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from tushakula.agent import AgentUnavailable, get_agent
+from tushakula.ratings import save_rating, csat_summary
 
 router = APIRouter()
 
 TWILIO_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 TWILIO_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
-TWILIO_FROM = os.getenv("TWILIO_WHATSAPP_FROM", "whatsapp:+17372508034")
-ALERT_TO = os.getenv("SUPPORT_ALERT_TO", "")  # e.g. whatsapp:+2547XXXXXXXX
+ALERT_TO = os.getenv("SUPPORT_ALERT_TO", "")
+WEBHOOK_BUDGET = 12.0
 
-_EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response/>'
 _seen_sids: "OrderedDict[str, bool]" = OrderedDict()
+_outbox: Dict[str, List[str]] = {}
+_awaiting_rating: Dict[str, bool] = {}
+_rate: Dict[str, deque] = {}
+RATE_MAX, RATE_WINDOW = 8, 60.0  # max 8 messages / minute / number
 
 
 def _first_seen(sid: str) -> bool:
@@ -37,19 +42,46 @@ def _first_seen(sid: str) -> bool:
     return True
 
 
+def _rate_ok(from_: str) -> bool:
+    now = time.monotonic()
+    q = _rate.setdefault(from_, deque())
+    while q and now - q[0] > RATE_WINDOW:
+        q.popleft()
+    if len(q) >= RATE_MAX:
+        return False
+    q.append(now)
+    return True
+
+
 def _ticket_for(from_: str) -> str:
+    """Channel-neutral ID: WhatsApp 'whatsapp:+2547...' and voice '+2547...'
+    both reduce to the same digits -> same session, same memory."""
     digits = "".join(ch for ch in from_ if ch.isdigit())
-    return f"WA-{digits[-12:]}"
+    return f"TU-{digits[-12:]}"
 
 
-async def _send_whatsapp(to: str, body: str, from_: str) -> None:
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(
-            f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_SID}/Messages.json",
-            auth=(TWILIO_SID, TWILIO_TOKEN),
-            data={"From": from_, "To": to, "Body": body},
-        )
-        resp.raise_for_status()
+def _twiml(messages: List[str]) -> Response:
+    body = "".join(f"<Message>{escape(m)}</Message>" for m in messages[:3])
+    return Response(
+        content=f'<?xml version="1.0" encoding="UTF-8"?><Response>{body}</Response>',
+        media_type="application/xml",
+    )
+
+
+async def _send_alert(body: str) -> None:
+    if not (TWILIO_SID and TWILIO_TOKEN and ALERT_TO):
+        return
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_SID}/Messages.json",
+                auth=(TWILIO_SID, TWILIO_TOKEN),
+                data={"From": "whatsapp:+14155238886", "To": ALERT_TO, "Body": body},
+            )
+            if resp.status_code >= 400:
+                print(f"[alert] Twilio {resp.status_code}: {resp.text[:200]}")
+    except Exception as e:
+        print(f"[alert] failed: {e}")
 
 
 async def _run_brain(policy_engine, ticket_id: str, user_id: str, body: str) -> Dict[str, Any]:
@@ -64,36 +96,6 @@ async def _run_brain(policy_engine, ticket_id: str, user_id: str, body: str) -> 
             pass
     result = policy_engine.evaluate(body)
     return {"reply": result.reply, "action": result.decision.value}
-
-
-async def _process_message(policy_engine, from_: str, to: str, body: str) -> None:
-    """Runs AFTER the webhook is acknowledged; delivers reply via REST."""
-    ticket_id = _ticket_for(from_)
-    sender = to or TWILIO_FROM
-    try:
-        result = await _run_brain(policy_engine, ticket_id, from_, body)
-        await _send_whatsapp(from_, result["reply"], sender)
-        if result.get("action") == "escalate" and ALERT_TO:
-            alert = (
-                f"🚨 Tushakula handoff {result.get('ticket_id') or ''}\n"
-                f"Customer: {from_}\n"
-                f"Last message: {body[:200]}\n"
-                f"Agent said: {result['reply'][:300]}"
-            )
-            try:
-                await _send_whatsapp(ALERT_TO, alert, sender)
-            except Exception:
-                pass  # alert failure must never break the customer reply
-    except Exception as e:
-        print(f"[whatsapp] processing failed for {from_}: {e}")
-        try:
-            await _send_whatsapp(
-                from_,
-                "Sorry — I hit a technical issue. A human will follow up shortly.",
-                sender,
-            )
-        except Exception:
-            pass
 
 
 class TurnRequest(BaseModel):
@@ -116,21 +118,14 @@ def _router_turn(policy_engine, turn_req: TurnRequest, note: Optional[str] = Non
         policy_engine.set_context(**turn_req.context)
     result = policy_engine.evaluate(turn_req.transcript)
     trace = ([note] if note else []) + result.trace
-    return TurnResponse(
-        reply=result.reply,
-        action=result.decision.value,
-        confidence=0.9,
-        trace=trace,
-    )
+    return TurnResponse(reply=result.reply, action=result.decision.value, confidence=0.9, trace=trace)
 
 
 @router.post("/turn", response_model=TurnResponse)
 async def evaluate_turn(request: Request, turn_req: TurnRequest):
-    """Evaluate a turn (used by web UI and Rust voice core)."""
     policy_engine = request.app.state.policy_engine
     if not policy_engine:
         raise HTTPException(status_code=503, detail="Policy engine not initialized")
-
     agent = get_agent()
     if agent is not None:
         context = dict(turn_req.context or {})
@@ -138,56 +133,79 @@ async def evaluate_turn(request: Request, turn_req: TurnRequest):
         if "days_since_purchase" in context:
             days = int(context["days_since_purchase"])
             window = int(context.get("refund_window_days", 30))
-            session.facts.update(
-                {
-                    "order_verified",
-                    "under_cap",
-                    "within_window" if days <= window else "outside_window",
-                }
-            )
+            session.facts.update({
+                "order_verified", "under_cap",
+                "within_window" if days <= window else "outside_window",
+            })
         try:
-            result = await agent.run_turn(
-                turn_req.ticket_id, turn_req.user_id, turn_req.transcript, context
-            )
+            result = await agent.run_turn(turn_req.ticket_id, turn_req.user_id, turn_req.transcript, context)
             return TurnResponse(**{k: result[k] for k in ("reply", "action", "confidence", "trace")})
         except AgentUnavailable as e:
-            return _router_turn(
-                policy_engine, turn_req,
-                note=f"agent unavailable ({e}) -> symbolic router fallback",
-            )
-
+            return _router_turn(policy_engine, turn_req, note=f"agent unavailable ({e}) -> symbolic router fallback")
     return _router_turn(policy_engine, turn_req, note="mode: router (no ASI_ONE_API_KEY set)")
 
 
 @router.post("/whatsapp")
 async def whatsapp_webhook(
     request: Request,
-    background_tasks: BackgroundTasks,
     From: str = Form(...),
     Body: str = Form(...),
     MessageSid: str = Form(...),
     To: str = Form(""),
 ):
-    """Twilio WhatsApp webhook: ack instantly, process in background."""
     policy_engine = request.app.state.policy_engine
     if not policy_engine:
         raise HTTPException(status_code=503, detail="Policy engine not initialized")
 
-    # Idempotency: Twilio retries must not double-process (e.g. double refunds).
     if not _first_seen(MessageSid):
-        return Response(content=_EMPTY_TWIML, media_type="application/xml")
+        return _twiml([])
 
-    if TWILIO_SID and TWILIO_TOKEN:
-        background_tasks.add_task(_process_message, policy_engine, From, To, Body)
-        return Response(content=_EMPTY_TWIML, media_type="application/xml")
+    # CSAT capture: a bare 1-5 right after a resolution is a rating, not a query.
+    stripped = Body.strip()
+    if _awaiting_rating.pop(From, False) and stripped in {"1", "2", "3", "4", "5"}:
+        save_rating(_ticket_for(From), int(stripped))
+        return _twiml(["Asante! Thanks for the feedback — it helps me improve. 🙏"])
 
-    # Fallback (no Twilio creds yet): synchronous TwiML, stable session.
-    result = await _run_brain(policy_engine, _ticket_for(From), From, Body)
-    twiml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        f"<Response><Message>{escape(result['reply'])}</Message></Response>"
-    )
-    return Response(content=twiml, media_type="application/xml")
+    if not _rate_ok(From):
+        return _twiml(["You're sending messages a bit fast — give me a few seconds and try again. 🙏"])
+
+    replies: List[str] = _outbox.pop(From, [])
+    ticket_id = _ticket_for(From)
+    task = asyncio.create_task(_run_brain(policy_engine, ticket_id, From, Body))
+
+    try:
+        result = await asyncio.wait_for(asyncio.shield(task), timeout=WEBHOOK_BUDGET)
+    except asyncio.TimeoutError:
+        def _stash(t: asyncio.Task) -> None:
+            try:
+                _outbox.setdefault(From, []).append(t.result()["reply"])
+            except Exception:
+                _outbox.setdefault(From, []).append(
+                    "Sorry — I hit a technical issue. A human will follow up shortly.")
+        task.add_done_callback(_stash)
+        replies.append("One moment — I'm checking that for you. Send any message (e.g. 'status') in a few seconds and I'll have your answer.")
+        return _twiml(replies)
+    except Exception as e:
+        print(f"[whatsapp] processing failed for {From}: {e}")
+        replies.append("Sorry — I hit a technical issue. A human will follow up shortly.")
+        return _twiml(replies)
+
+    reply = result["reply"]
+    if result.get("action") == "escalate":
+        if result.get("ticket_id"):
+            reply += f" Your reference: {result['ticket_id']}."
+        asyncio.create_task(_send_alert(
+            f"🚨 Tushakula handoff {result.get('ticket_id') or ''}\nCustomer: {From}\nMessage: {Body[:200]}"))
+    replies.append(reply)
+    if result.get("action") == "resolve":
+        _awaiting_rating[From] = True
+        replies.append("How did I do? Reply 1-5 ⭐ (5 = great)")
+    return _twiml(replies)
+
+
+@router.get("/csat")
+async def get_csat():
+    return csat_summary()
 
 
 @router.get("/policies")
@@ -195,10 +213,7 @@ async def list_policies(request: Request):
     policy_engine = request.app.state.policy_engine
     if not policy_engine:
         raise HTTPException(status_code=503, detail="Policy engine not initialized")
-    return {
-        "count": len(policy_engine.get_loaded_policies()),
-        "policies": policy_engine.get_loaded_policies(),
-    }
+    return {"count": len(policy_engine.get_loaded_policies()), "policies": policy_engine.get_loaded_policies()}
 
 
 @router.get("/health")
@@ -206,7 +221,9 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "tushakula-brain",
-        "version": "0.3.0",
+        "version": "0.5.1",
         "mode": "agent" if get_agent() else "router",
-        "whatsapp": "async-rest" if (TWILIO_SID and TWILIO_TOKEN) else "sync-twiml",
+        "whatsapp": "twiml-sync+outbox (trial-safe)",
+        "features": ["identity-gate", "multi-domain-tools", "persistent-memory",
+                     "multilingual", "csat", "rate-limit", "cross-channel-memory"],
     }
